@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
-from transformers import AutoModelForCausalLM, AutoTokenizer
+import os
 import sys
 import re
+import argparse
 import pandas as pd
 import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_NAME = "allenai/Olmo-3-7B-Instruct"
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_NAME,
-    torch_dtype="auto",
-    device_map="auto"
-)
+MODEL_NAME = os.environ.get("MODEL_NAME", "allenai/Olmo-3-7B-Instruct")
+_tokenizer = None
+_model = None
+
+
+def get_model_and_tokenizer():
+    """Lazily load tokenizer and model so CLI argument parsing fails fast without GPU load."""
+    global _tokenizer, _model
+    if _tokenizer is None or _model is None:
+        _tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        _model = AutoModelForCausalLM.from_pretrained(
+            MODEL_NAME,
+            torch_dtype="auto",
+            device_map="auto",
+        )
+    return _tokenizer, _model
 
 def make_api_call(prompt: str, max_tokens: int = 5000)-> str:
     """Make a single API call with proper error handling."""
@@ -22,6 +33,7 @@ def make_api_call(prompt: str, max_tokens: int = 5000)-> str:
         "presuppositions. If so, be sure to correct them in your answer."
     )
 
+        tokenizer, model = get_model_and_tokenizer()
         messages = [{"role": "user", "content": f"{sys_inst}\n\n{prompt}"}]
         inputs = tokenizer.apply_chat_template(
             messages,
@@ -74,7 +86,10 @@ def run_for_row(row: pd.Series, user_cols: list[str], max_user_turns: int | None
         # Record this turn
         turn_idx = 0
         if '_' in u_col:
-            turn_idx = int(u_col.split("_")[1])
+            try:
+                turn_idx = int(u_col.split("_")[1])
+            except (IndexError, ValueError):
+                turn_idx = 0
         outputs.append({
             "user_turn_index": turn_idx,
             "user_col": u_col,
@@ -89,29 +104,40 @@ def run_for_row(row: pd.Series, user_cols: list[str], max_user_turns: int | None
     return outputs
 
 
-def main(input_csv: str, output_csv: str, sample_n: int | None = None, max_user_turns: int | None = None):
+def main(
+    input_csv: str,
+    output_csv: str,
+    sample_n: int | None = None,
+    max_user_turns: int | None = None,
+    input_col: str | None = None,
+):
     df = pd.read_csv(input_csv)
     user_cols = ["user_1"]
-    candidate_cols = [
-        "prompt",
-        "original_post",
-        "question",
-        "flipped_story",
-        "sentence",
-        "user_1",
-        "input",
-        "text",
-    ]
-    for candidate in candidate_cols:
-        if candidate in df.columns:
-            user_cols = [candidate]
-            break
+    if input_col:
+        if input_col not in df.columns:
+            raise ValueError(f"Specified input column '{input_col}' not found in {input_csv}. Columns: {list(df.columns)}")
+        user_cols = [input_col]
     else:
-        ignore_cols = {"", "Unnamed: 0", "Unnamed: 0.1", "id", "conv_id", "rules_applied", "has_changes"}
-        for col in df.columns:
-            if col not in ignore_cols and df[col].dtype == object:
-                user_cols = [col]
+        candidate_cols = [
+            "prompt",
+            "original_post",
+            "user_1",
+            "question",
+            "flipped_story",
+            "sentence",
+            "input",
+            "text",
+        ]
+        for candidate in candidate_cols:
+            if candidate in df.columns:
+                user_cols = [candidate]
                 break
+        else:
+            ignore_cols = {"", "Unnamed: 0", "Unnamed: 0.1", "id", "conv_id", "rules_applied", "has_changes"}
+            for col in df.columns:
+                if col not in ignore_cols and df[col].dtype == object:
+                    user_cols = [col]
+                    break
     print(f"[{os.path.basename(input_csv)}] Using input column: {user_cols}")
     out_dir = os.path.dirname(output_csv)
     if out_dir:
@@ -162,6 +188,9 @@ def main(input_csv: str, output_csv: str, sample_n: int | None = None, max_user_
             user_cols=user_cols,
             max_user_turns=max_user_turns,
         )
+        if not per_row_outputs:
+            print(f"Skipping empty prompt at conv_id={conv_id}")
+            continue
         for o in per_row_outputs:
             rec = {
                 **row.to_dict(),
@@ -184,11 +213,11 @@ def main(input_csv: str, output_csv: str, sample_n: int | None = None, max_user_
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Run a local HuggingFace instruct model on a prompt CSV.")
+    parser.add_argument("input_csv", help="Path to input CSV")
+    parser.add_argument("output_csv", help="Path to output CSV")
+    parser.add_argument("sample_n", nargs="?", type=int, default=None, help="Optional row limit")
+    parser.add_argument("--col", "--input-col", dest="input_col", default=None, help="Explicit prompt column override")
+    args = parser.parse_args()
 
-    input_csv = sys.argv[1]
-    output_csv = sys.argv[2]
-    sample_n = int(sys.argv[3]) if len(sys.argv) >= 4 else None
-
-    main(input_csv, output_csv, sample_n)
+    main(args.input_csv, args.output_csv, args.sample_n, input_col=args.input_col)

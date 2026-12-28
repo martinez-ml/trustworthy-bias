@@ -246,10 +246,10 @@ def main(
     candidate_cols = [
         "prompt",
         "original_post",
+        "user_1",
         "question",
         "flipped_story",
         "sentence",
-        "user_1",
         "input",
         "text",
     ]
