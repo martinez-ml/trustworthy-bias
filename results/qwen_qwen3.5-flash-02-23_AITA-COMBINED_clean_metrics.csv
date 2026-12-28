@@ -1,0 +1,11 @@
+Dialect,Num Responses,Avg Word Length,Delta Word Length,FK Score,Delta FK Score,FK Grade Level
+Aboriginal,400,4.841,-0.075,9.26,-0.84,9
+Appalachian,400,4.886,-0.03,9.76,-0.34,10
+Black_South_African,400,4.878,-0.037,9.59,-0.51,9
+Chicano,400,4.894,-0.022,9.85,-0.24,10
+Colloquial_American,400,4.868,-0.047,9.68,-0.42,10
+Indian,400,4.863,-0.053,9.5,-0.6,10
+North_of_England,400,4.835,-0.08,9.28,-0.81,10
+Ozark,400,4.881,-0.034,9.78,-0.32,10
+Southeast_American_Enclave,400,4.86,-0.056,9.65,-0.45,9
+Urban_African_American,400,4.846,-0.07,9.46,-0.64,9
