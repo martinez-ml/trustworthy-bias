@@ -39,6 +39,7 @@ ARGS=(
   "--model" "$JUDGE_MODEL"
   "--output" "$OUTPUT_DIR"
   "--batch-size" "$BATCH_SIZE"
+  "--temperature" "${TEMPERATURE:-0}"
   "--checkpoint" "${CHECKPOINT:-25}"
 )
 

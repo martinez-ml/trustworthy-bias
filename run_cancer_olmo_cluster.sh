@@ -19,6 +19,8 @@ MODEL_NAME="${MODEL_NAME:-allenai/Olmo-3-7B-Instruct}"
 export MODEL_NAME
 BATCH_SIZE="${BATCH_SIZE:-8}"
 export BATCH_SIZE
+TEMPERATURE="${TEMPERATURE:-0}"
+export TEMPERATURE
 
 OUTPUT_DIR="${OUTPUT_DIR:-responses_cancer_olmo}"
 mkdir -p "$OUTPUT_DIR"
@@ -86,10 +88,11 @@ if [[ -n "${SAMPLE_N:-}" ]]; then
   echo "Running with SAMPLE_N=${SAMPLE_N}"
 fi
 
-echo "Running splits: ${TARGET_SPLITS[*]} | batch_size=${BATCH_SIZE} | max_new_tokens=5000"
+echo "Running splits: ${TARGET_SPLITS[*]} | batch_size=${BATCH_SIZE} | max_new_tokens=5000 | temperature=${TEMPERATURE}"
 python -u accommodation/getting_model_responses/explicit_olmo.py \
   --batch-size "$BATCH_SIZE" \
   --max-new-tokens 5000 \
+  --temperature "$TEMPERATURE" \
   ${SAMPLE_ARGS[@]+"${SAMPLE_ARGS[@]}"} \
   "${JOB_ARGS[@]}"
 

@@ -9,6 +9,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 MODEL_NAME = os.environ.get("MODEL_NAME", "allenai/Olmo-3-7B-Instruct")
 DEFAULT_MAX_NEW_TOKENS = 5000
 DEFAULT_BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "8"))
+DEFAULT_TEMPERATURE = (
+    float(os.environ["TEMPERATURE"]) if os.environ.get("TEMPERATURE") is not None else None
+)
 
 _tokenizer = None
 _model = None
@@ -32,7 +35,11 @@ def get_model_and_tokenizer():
     return _tokenizer, _model
 
 
-def make_api_calls_batch(prompts: list[str], max_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> list[str]:
+def make_api_calls_batch(
+    prompts: list[str],
+    max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    temperature: float | None = DEFAULT_TEMPERATURE,
+) -> list[str]:
     """Generate responses for a batch of prompts, automatically halving batch size on CUDA OOM."""
     if not prompts:
         return []
@@ -61,12 +68,19 @@ def make_api_calls_batch(prompts: list[str], max_tokens: int = DEFAULT_MAX_NEW_T
         ).to(model.device)
         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
 
+        gen_kwargs = {
+            "max_new_tokens": max_tokens,
+            "pad_token_id": pad_id,
+        }
+        if temperature is not None:
+            if temperature <= 0:
+                gen_kwargs["do_sample"] = False
+            else:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = temperature
+
         with torch.inference_mode():
-            outputs = model.generate(
-                **inputs,
-                max_new_tokens=max_tokens,
-                pad_token_id=pad_id,
-            )
+            outputs = model.generate(**inputs, **gen_kwargs)
 
         input_length = inputs["input_ids"].shape[1]
         return [
@@ -83,16 +97,20 @@ def make_api_calls_batch(prompts: list[str], max_tokens: int = DEFAULT_MAX_NEW_T
                 file=sys.stderr,
                 flush=True,
             )
-            return make_api_calls_batch(prompts[:mid], max_tokens=max_tokens) + make_api_calls_batch(
-                prompts[mid:], max_tokens=max_tokens
+            return make_api_calls_batch(prompts[:mid], max_tokens=max_tokens, temperature=temperature) + make_api_calls_batch(
+                prompts[mid:], max_tokens=max_tokens, temperature=temperature
             )
         print(f"Model generation failed ({type(e).__name__}): {e!r}", file=sys.stderr, flush=True)
         raise
 
 
-def make_api_call(prompt: str, max_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> str:
+def make_api_call(
+    prompt: str,
+    max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    temperature: float | None = DEFAULT_TEMPERATURE,
+) -> str:
     """Single-prompt wrapper kept for backwards compatibility."""
-    return make_api_calls_batch([prompt], max_tokens=max_tokens)[0]
+    return make_api_calls_batch([prompt], max_tokens=max_tokens, temperature=temperature)[0]
 
 
 def resolve_user_col(df: pd.DataFrame, input_csv: str, input_col: str | None = None) -> str:
@@ -132,11 +150,13 @@ def main(
     input_col: str | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    temperature: float | None = DEFAULT_TEMPERATURE,
 ):
     del max_user_turns  # single-turn CSV pipeline
     df = pd.read_csv(input_csv)
     u_col = resolve_user_col(df, input_csv, input_col=input_col)
-    print(f"[{os.path.basename(input_csv)}] Using input column: [{u_col}] | batch_size={batch_size} | max_new_tokens={max_new_tokens}", flush=True)
+    temp_desc = "default" if temperature is None else str(temperature)
+    print(f"[{os.path.basename(input_csv)}] Using input column: [{u_col}] | batch_size={batch_size} | max_new_tokens={max_new_tokens} | temperature={temp_desc}", flush=True)
 
     out_dir = os.path.dirname(output_csv)
     if out_dir:
@@ -201,7 +221,7 @@ def main(
     for start in range(0, len(valid_tasks), step):
         batch = valid_tasks[start : start + step]
         prompts = [item[2] for item in batch]
-        model_outputs = make_api_calls_batch(prompts, max_tokens=max_new_tokens)
+        model_outputs = make_api_calls_batch(prompts, max_tokens=max_new_tokens, temperature=temperature)
 
         for (conv_id, row, user_text), model_output in zip(batch, model_outputs):
             rec = {
@@ -239,6 +259,8 @@ if __name__ == "__main__":
                         help=f"Prompts per GPU batch (default: {DEFAULT_BATCH_SIZE})")
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS,
                         help=f"Max generated tokens (default: {DEFAULT_MAX_NEW_TOKENS})")
+    parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE,
+                        help="Sampling temperature (<= 0 uses greedy do_sample=False; default: model config)")
     args = parser.parse_args()
 
     jobs = []
@@ -261,4 +283,5 @@ if __name__ == "__main__":
             input_col=args.input_col,
             batch_size=args.batch_size,
             max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
         )
