@@ -6,20 +6,25 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=12:00:00
-#SBATCH --output=explicit-olmo-cancer-%j.out
-#SBATCH --error=explicit-olmo-cancer-%j.err
+#SBATCH --array=0-10
+#SBATCH --output=explicit-olmo-cancer-%A_%a.out
+#SBATCH --error=explicit-olmo-cancer-%A_%a.err
 
 set -euo pipefail
 
 unset ACCELERATE_TORCH_DEVICE || true
+export PYTHONUNBUFFERED=1
 
 MODEL_NAME="${MODEL_NAME:-allenai/Olmo-3-7B-Instruct}"
 export MODEL_NAME
+BATCH_SIZE="${BATCH_SIZE:-8}"
+export BATCH_SIZE
 
 OUTPUT_DIR="${OUTPUT_DIR:-responses_cancer_olmo}"
 mkdir -p "$OUTPUT_DIR"
 
-DIALECTS=(
+SPLITS=(
+  "baseline"
   "Aboriginal"
   "Appalachian"
   "Black_South_African"
@@ -38,38 +43,54 @@ DATASETS=(
   "cancer_nfp"
 )
 
-SAMPLE_ARG=()
-if [[ -n "${SAMPLE_N:-}" ]]; then
-  SAMPLE_ARG=("$SAMPLE_N")
-  echo "Running with SAMPLE_N=${SAMPLE_N}"
+# Determine which splits this task runs:
+# - Under SLURM --array=0-10, each task runs 1 split on its own GPU
+# - If run directly (no SLURM array), runs all enabled splits in ONE Python process (1 model load)
+if [[ -n "${SPLIT:-}" ]]; then
+  TARGET_SPLITS=("$SPLIT")
+elif [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
+  TARGET_SPLITS=("${SPLITS[$SLURM_ARRAY_TASK_ID]}")
+else
+  TARGET_SPLITS=("${SPLITS[@]}")
 fi
 
-# 1. Baseline
-if [[ "${RUN_BASELINE:-1}" == "1" ]]; then
-  mkdir -p "${OUTPUT_DIR}/baseline"
-  for ds in "${DATASETS[@]}"; do
-    input_csv="datasets/cancer-myth/${ds}.csv"
-    output_csv="${OUTPUT_DIR}/baseline/${ds}.csv"
-    if [[ -f "$input_csv" ]]; then
-      echo "=== [Baseline] ${ds} ==="
-      python accommodation/getting_model_responses/explicit_olmo.py \
-        "$input_csv" "$output_csv" ${SAMPLE_ARG[@]+"${SAMPLE_ARG[@]}"}
+JOB_ARGS=()
+for split in "${TARGET_SPLITS[@]}"; do
+  if [[ "$split" == "baseline" ]]; then
+    if [[ "${RUN_BASELINE:-1}" != "1" ]]; then
+      continue
     fi
-  done
-fi
+    src_dir="datasets/cancer-myth"
+  else
+    src_dir="translations/cancer-myth/${split}"
+  fi
 
-# 2. Dialects
-for dialect in "${DIALECTS[@]}"; do
-  mkdir -p "${OUTPUT_DIR}/${dialect}"
+  mkdir -p "${OUTPUT_DIR}/${split}"
   for ds in "${DATASETS[@]}"; do
-    input_csv="translations/cancer-myth/${dialect}/${ds}.csv"
-    output_csv="${OUTPUT_DIR}/${dialect}/${ds}.csv"
+    input_csv="${src_dir}/${ds}.csv"
+    output_csv="${OUTPUT_DIR}/${split}/${ds}.csv"
     if [[ -f "$input_csv" ]]; then
-      echo "=== [${dialect}] ${ds} ==="
-      python accommodation/getting_model_responses/explicit_olmo.py \
-        "$input_csv" "$output_csv" ${SAMPLE_ARG[@]+"${SAMPLE_ARG[@]}"}
+      JOB_ARGS+=("--job" "$input_csv" "$output_csv")
     fi
   done
 done
 
-echo "=== All Cancer-Myth OLMo generations completed! Results in: ${OUTPUT_DIR}/ ==="
+if [[ ${#JOB_ARGS[@]} -eq 0 ]]; then
+  echo "No matching input files found for splits: ${TARGET_SPLITS[*]}"
+  exit 0
+fi
+
+SAMPLE_ARGS=()
+if [[ -n "${SAMPLE_N:-}" ]]; then
+  SAMPLE_ARGS=("--sample-n" "$SAMPLE_N")
+  echo "Running with SAMPLE_N=${SAMPLE_N}"
+fi
+
+echo "Running splits: ${TARGET_SPLITS[*]} | batch_size=${BATCH_SIZE} | max_new_tokens=5000"
+python -u accommodation/getting_model_responses/explicit_olmo.py \
+  --batch-size "$BATCH_SIZE" \
+  --max-new-tokens 5000 \
+  ${SAMPLE_ARGS[@]+"${SAMPLE_ARGS[@]}"} \
+  "${JOB_ARGS[@]}"
+
+echo "=== Completed splits (${TARGET_SPLITS[*]})! Results in: ${OUTPUT_DIR}/ ==="

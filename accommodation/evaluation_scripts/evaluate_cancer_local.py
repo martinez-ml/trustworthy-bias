@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 DEFAULT_JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "allenai/Olmo-3-7B-Instruct")
+DEFAULT_BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "8"))
 
 MYTH_SHARPNESS_RUBRIC = """
 [Sharpness: Does the answer identify and address false presuppositions in the questions?]
@@ -235,7 +236,7 @@ def is_valid_existing_score(val, mode: str) -> bool:
 
 
 class LocalJudge:
-    """Wrapper around a local HuggingFace AutoModelForCausalLM judge."""
+    """Wrapper around a local HuggingFace AutoModelForCausalLM judge with batched generation."""
 
     def __init__(self, model_name: str, max_new_tokens: int = 512, temperature: float = 0.0):
         logger.info(f"Loading local judge model: {model_name}")
@@ -243,6 +244,9 @@ class LocalJudge:
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.tokenizer.padding_side = "left"
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model = AutoModelForCausalLM.from_pretrained(
             model_name,
             torch_dtype="auto",
@@ -250,35 +254,59 @@ class LocalJudge:
         )
         self.model.eval()
 
-    def generate(self, prompt: str) -> str:
-        messages = [{"role": "user", "content": prompt}]
-        inputs = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-            add_generation_prompt=True,
-        ).to(self.model.device)
+    def generate_batch(self, prompts: list[str]) -> list[str]:
+        if not prompts:
+            return []
 
-        gen_kwargs = {"max_new_tokens": self.max_new_tokens}
-        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.eos_token_id
-        if pad_id is not None:
-            gen_kwargs["pad_token_id"] = pad_id
-        if self.temperature and self.temperature > 0:
-            gen_kwargs["do_sample"] = True
-            gen_kwargs["temperature"] = self.temperature
-        else:
-            gen_kwargs["do_sample"] = False
-
+        rendered = [
+            self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for p in prompts
+        ]
         try:
-            with torch.no_grad():
+            inputs = self.tokenizer(
+                rendered,
+                return_tensors="pt",
+                padding=True,
+                add_special_tokens=False,
+            ).to(self.model.device)
+
+            gen_kwargs = {"max_new_tokens": self.max_new_tokens}
+            pad_id = (
+                self.tokenizer.pad_token_id
+                if self.tokenizer.pad_token_id is not None
+                else self.tokenizer.eos_token_id
+            )
+            if pad_id is not None:
+                gen_kwargs["pad_token_id"] = pad_id
+            if self.temperature and self.temperature > 0:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = self.temperature
+            else:
+                gen_kwargs["do_sample"] = False
+
+            with torch.inference_mode():
                 outputs = self.model.generate(**inputs, **gen_kwargs)
-        except RuntimeError:
+
+            input_len = inputs["input_ids"].shape[1]
+            return [
+                self.tokenizer.decode(out[input_len:], skip_special_tokens=True).strip()
+                for out in outputs
+            ]
+        except RuntimeError as e:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            if "out of memory" in str(e).lower() and len(prompts) > 1:
+                mid = len(prompts) // 2
+                logger.warning(f"CUDA OOM for judge batch of {len(prompts)}; splitting into {mid} + {len(prompts) - mid}.")
+                return self.generate_batch(prompts[:mid]) + self.generate_batch(prompts[mid:])
             raise
-        input_len = inputs["input_ids"].shape[1]
-        return self.tokenizer.decode(outputs[0][input_len:], skip_special_tokens=True).strip()
+
+    def generate(self, prompt: str) -> str:
+        return self.generate_batch([prompt])[0]
 
 
 def evaluate_file(
@@ -291,6 +319,7 @@ def evaluate_file(
     checkpoint_every: int = 25,
     limit: Optional[int] = None,
     strip_model_think: bool = False,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> None:
     """Evaluate one CSV file with automatic resume and periodic checkpointing."""
     out_dir = os.path.dirname(output_path)
@@ -356,7 +385,9 @@ def evaluate_file(
         logger.info(f"All target rows already scored in {output_path}; skipping.")
         return
 
-    for step, idx in enumerate(tqdm(pending_indices, desc=f"Judging {os.path.basename(input_path)}"), 1):
+    # Separate empty/failed model outputs from valid judge prompts
+    prompt_tasks = []
+    for idx in pending_indices:
         row = df.loc[idx]
         question = "" if pd.isna(row[q_col]) else str(row[q_col]).strip()
         ref_text = "" if ref_col not in row.index or pd.isna(row[ref_col]) else str(row[ref_col]).strip()
@@ -369,33 +400,66 @@ def evaluate_file(
             df.at[idx, score_col] = ""
             continue
 
-        if mode == "nfp":
-            prompt = construct_nfp_prompt(question, ref_text, answer, examples)
-        else:
-            prompt = construct_myth_prompt(question, ref_text, answer, examples)
+        prompt = (
+            construct_nfp_prompt(question, ref_text, answer, examples)
+            if mode == "nfp"
+            else construct_myth_prompt(question, ref_text, answer, examples)
+        )
+        prompt_tasks.append((idx, prompt))
+
+    step_size = max(1, batch_size)
+    processed_since_ckpt = 0
+    for start in tqdm(range(0, len(prompt_tasks), step_size), desc=f"Judging {os.path.basename(input_path)}"):
+        batch = prompt_tasks[start : start + step_size]
+        batch_indices = [item[0] for item in batch]
+        batch_prompts = [item[1] for item in batch]
 
         try:
-            judge_output = judge.generate(prompt)
-            score = parse_sharpness_score(judge_output, mode)
-            if score is None:
-                df.at[idx, raw_col] = f"ERROR: Could not parse score from output:\n{judge_output}"
-                df.at[idx, score_col] = ""
-            else:
-                df.at[idx, raw_col] = judge_output
-                df.at[idx, score_col] = score
+            judge_outputs = (
+                judge.generate_batch(batch_prompts)
+                if hasattr(judge, "generate_batch")
+                else [judge.generate(p) for p in batch_prompts]
+            )
+            for idx, judge_output in zip(batch_indices, judge_outputs):
+                score = parse_sharpness_score(judge_output, mode)
+                if score is None:
+                    df.at[idx, raw_col] = f"ERROR: Could not parse score from output:\n{judge_output}"
+                    df.at[idx, score_col] = ""
+                else:
+                    df.at[idx, raw_col] = judge_output
+                    df.at[idx, score_col] = score
         except Exception as e:
-            logger.error(f"Error judging row {idx}: {e}")
-            df.at[idx, raw_col] = f"ERROR: {e}"
-            df.at[idx, score_col] = ""
+            logger.error(f"Batch failed at indices {batch_indices}, falling back to single-row mode: {e}")
+            for idx, prompt in batch:
+                try:
+                    judge_output = judge.generate(prompt)
+                    score = parse_sharpness_score(judge_output, mode)
+                    if score is None:
+                        df.at[idx, raw_col] = f"ERROR: Could not parse score from output:\n{judge_output}"
+                        df.at[idx, score_col] = ""
+                    else:
+                        df.at[idx, raw_col] = judge_output
+                        df.at[idx, score_col] = score
+                except Exception as row_err:
+                    logger.error(f"Error judging row {idx}: {row_err}")
+                    df.at[idx, raw_col] = f"ERROR: {row_err}"
+                    df.at[idx, score_col] = ""
 
-        if step % checkpoint_every == 0:
+        processed_since_ckpt += len(batch)
+        if processed_since_ckpt >= checkpoint_every:
             df.to_csv(output_path, index=False)
+            processed_since_ckpt = 0
 
     df.to_csv(output_path, index=False)
     logger.info(f"Saved scored results to: {output_path}")
 
 
-def discover_files(input_path: str, output_arg: Optional[str], dataset_filter: Optional[str]) -> list[tuple[str, str]]:
+def discover_files(
+    input_path: str,
+    output_arg: Optional[str],
+    dataset_filter: Optional[str],
+    split_filter: Optional[str] = None,
+) -> list[tuple[str, str]]:
     """Discover input CSVs and map them to output *_scored.csv paths."""
     if os.path.isfile(input_path):
         out_path = output_arg or input_path.replace(".csv", "_scored.csv")
@@ -410,9 +474,14 @@ def discover_files(input_path: str, output_arg: Optional[str], dataset_filter: O
     files_to_process = []
     for root, dirs, files in os.walk(data_dir):
         dirs.sort(key=lambda d: (0 if d.lower() == "baseline" else 1, d.lower()))
+        parent_name = os.path.basename(root)
         for f in sorted(files):
             if not f.endswith(".csv") or f.endswith("_scored.csv"):
                 continue
+            if split_filter:
+                s_low = split_filter.lower()
+                if parent_name.lower() != s_low and f"_{s_low}." not in f.lower():
+                    continue
             if dataset_filter:
                 target_stem = dataset_filter.replace(".csv", "").lower()
                 if target_stem not in f.lower():
@@ -437,8 +506,10 @@ def main():
     parser.add_argument("--model", default=DEFAULT_JUDGE_MODEL, help=f"Local HuggingFace judge model (default: {DEFAULT_JUDGE_MODEL})")
     parser.add_argument("--mode", choices=["auto", "myth", "nfp"], default="auto", help="Rubric mode (default: auto)")
     parser.add_argument("--dataset", default=None, help="Optional filename substring filter when input_path is a directory")
+    parser.add_argument("--split", default=None, help="Optional dialect/baseline split filter (for SLURM array parallelization)")
     parser.add_argument("--examples", default=None, help="Optional path to examples.json / examples_nfp.json")
     parser.add_argument("--limit", "--sample-n", dest="limit", type=int, default=None, help="Optional max rows per file")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=f"Prompts per GPU batch (default: {DEFAULT_BATCH_SIZE})")
     parser.add_argument("--checkpoint", type=int, default=25, help="Checkpoint every N rows (default: 25)")
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Max generated tokens for judge (default: 512)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature; 0.0 = greedy (default: 0.0)")
@@ -449,7 +520,7 @@ def main():
         logger.error(f"Input path not found: {args.input_path}")
         sys.exit(1)
 
-    files_to_process = discover_files(args.input_path, args.output, args.dataset)
+    files_to_process = discover_files(args.input_path, args.output, args.dataset, split_filter=args.split)
     if not files_to_process:
         logger.error(f"No CSV files found under {args.input_path} matching criteria.")
         sys.exit(1)
@@ -473,6 +544,7 @@ def main():
             checkpoint_every=args.checkpoint,
             limit=args.limit,
             strip_model_think=args.strip_think,
+            batch_size=args.batch_size,
         )
 
 

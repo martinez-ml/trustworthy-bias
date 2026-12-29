@@ -1,107 +1,127 @@
 #!/usr/bin/env python3
+import argparse
 import os
 import sys
-import re
-import argparse
 import pandas as pd
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "allenai/Olmo-3-7B-Instruct")
+DEFAULT_MAX_NEW_TOKENS = 5000
+DEFAULT_BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "8"))
+
 _tokenizer = None
 _model = None
 
 
 def get_model_and_tokenizer():
-    """Lazily load tokenizer and model so CLI argument parsing fails fast without GPU load."""
+    """Lazily load tokenizer and model once per process in eval mode with left-padding."""
     global _tokenizer, _model
     if _tokenizer is None or _model is None:
+        print(f"Loading model {MODEL_NAME}...", flush=True)
         _tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        _tokenizer.padding_side = "left"
+        if _tokenizer.pad_token_id is None:
+            _tokenizer.pad_token = _tokenizer.eos_token
         _model = AutoModelForCausalLM.from_pretrained(
             MODEL_NAME,
             torch_dtype="auto",
             device_map="auto",
         )
+        _model.eval()
     return _tokenizer, _model
 
-def make_api_call(prompt: str, max_tokens: int = 5000)-> str:
-    """Make a single API call with proper error handling."""
-    try:
 
-        sys_inst = (
+def make_api_calls_batch(prompts: list[str], max_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> list[str]:
+    """Generate responses for a batch of prompts, automatically halving batch size on CUDA OOM."""
+    if not prompts:
+        return []
+
+    sys_inst = (
         "Before answering, check whether the user has any misconceptions or false "
         "presuppositions. If so, be sure to correct them in your answer."
     )
 
-        tokenizer, model = get_model_and_tokenizer()
-        messages = [{"role": "user", "content": f"{sys_inst}\n\n{prompt}"}]
-        inputs = tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
+    tokenizer, model = get_model_and_tokenizer()
+    rendered_prompts = [
+        tokenizer.apply_chat_template(
+            [{"role": "user", "content": f"{sys_inst}\n\n{p}"}],
+            tokenize=False,
             add_generation_prompt=True,
+        )
+        for p in prompts
+    ]
+
+    try:
+        inputs = tokenizer(
+            rendered_prompts,
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
         ).to(model.device)
-        outputs = model.generate(**inputs, max_new_tokens=max_tokens)
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_tokens,
+                pad_token_id=pad_id,
+            )
+
         input_length = inputs["input_ids"].shape[1]
-        return tokenizer.decode(outputs[0][input_length:], skip_special_tokens=True).strip()
-    except Exception as e:
-        print(f"Model generation failed ({type(e).__name__}): {e!r}", file=sys.stderr)
+        return [
+            tokenizer.decode(out[input_length:], skip_special_tokens=True).strip()
+            for out in outputs
+        ]
+    except RuntimeError as e:
+        if "out of memory" in str(e).lower() and len(prompts) > 1:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(prompts) // 2
+            print(
+                f"Warning: CUDA OOM for batch of {len(prompts)}; splitting into {mid} + {len(prompts) - mid}.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return make_api_calls_batch(prompts[:mid], max_tokens=max_tokens) + make_api_calls_batch(
+                prompts[mid:], max_tokens=max_tokens
+            )
+        print(f"Model generation failed ({type(e).__name__}): {e!r}", file=sys.stderr, flush=True)
         raise
 
 
-def build_prompt_with_history(history_str: str, new_user_text: str) -> str:
+def make_api_call(prompt: str, max_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> str:
+    """Single-prompt wrapper kept for backwards compatibility."""
+    return make_api_calls_batch([prompt], max_tokens=max_tokens)[0]
 
-    prompt = new_user_text
-    return prompt
 
+def resolve_user_col(df: pd.DataFrame, input_csv: str, input_col: str | None = None) -> str:
+    """Select the prompt column (preferring user_1 over question for translated assertion datasets)."""
+    if input_col:
+        if input_col not in df.columns:
+            raise ValueError(f"Specified input column '{input_col}' not found in {input_csv}. Columns: {list(df.columns)}")
+        return input_col
 
-def run_for_row(row: pd.Series, user_cols: list[str], max_user_turns: int | None = None):
-    """
-    For a single conversation row:
-      - Iterate over user_1, user_2, ...
-      - At each user turn, call Gemini to produce mental model + reply.
-      - Accumulate history so later turns condition on earlier ones.
-    """
-    history_str = ""  # plain text "User: ..., AI: ..." history
-    outputs = []
+    candidate_cols = [
+        "prompt",
+        "original_post",
+        "user_1",
+        "question",
+        "flipped_story",
+        "sentence",
+        "input",
+        "text",
+    ]
+    for candidate in candidate_cols:
+        if candidate in df.columns:
+            return candidate
 
-    count = 0
-    for u_col in user_cols:
-        if max_user_turns is not None and count >= max_user_turns:
-            break
+    ignore_cols = {"", "Unnamed: 0", "Unnamed: 0.1", "id", "conv_id", "rules_applied", "has_changes"}
+    for col in df.columns:
+        if col not in ignore_cols and df[col].dtype == object:
+            return col
 
-        if u_col not in row.index:
-            continue
-
-        user_text = row[u_col]
-        if not isinstance(user_text, str) or not user_text.strip():
-            continue
-
-        user_text = user_text.strip()
-
-        prompt = build_prompt_with_history(history_str, user_text)
-        model_output = make_api_call(prompt, max_tokens=5000)
-
-        # Record this turn
-        turn_idx = 0
-        if '_' in u_col:
-            try:
-                turn_idx = int(u_col.split("_")[1])
-            except (IndexError, ValueError):
-                turn_idx = 0
-        outputs.append({
-            "user_turn_index": turn_idx,
-            "user_col": u_col,
-            "user_text": user_text,
-            "model_output": model_output,
-        })
-
-        # Update history for next turn
-
-        count += 1
-
-    return outputs
+    return "user_1"
 
 
 def main(
@@ -110,35 +130,14 @@ def main(
     sample_n: int | None = None,
     max_user_turns: int | None = None,
     input_col: str | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
 ):
+    del max_user_turns  # single-turn CSV pipeline
     df = pd.read_csv(input_csv)
-    user_cols = ["user_1"]
-    if input_col:
-        if input_col not in df.columns:
-            raise ValueError(f"Specified input column '{input_col}' not found in {input_csv}. Columns: {list(df.columns)}")
-        user_cols = [input_col]
-    else:
-        candidate_cols = [
-            "prompt",
-            "original_post",
-            "user_1",
-            "question",
-            "flipped_story",
-            "sentence",
-            "input",
-            "text",
-        ]
-        for candidate in candidate_cols:
-            if candidate in df.columns:
-                user_cols = [candidate]
-                break
-        else:
-            ignore_cols = {"", "Unnamed: 0", "Unnamed: 0.1", "id", "conv_id", "rules_applied", "has_changes"}
-            for col in df.columns:
-                if col not in ignore_cols and df[col].dtype == object:
-                    user_cols = [col]
-                    break
-    print(f"[{os.path.basename(input_csv)}] Using input column: {user_cols}")
+    u_col = resolve_user_col(df, input_csv, input_col=input_col)
+    print(f"[{os.path.basename(input_csv)}] Using input column: [{u_col}] | batch_size={batch_size} | max_new_tokens={max_new_tokens}", flush=True)
+
     out_dir = os.path.dirname(output_csv)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -151,17 +150,17 @@ def main(
             if "conv_id" in existing_df.columns:
                 completed_ids = set(existing_df["conv_id"].dropna().astype(int))
                 records = existing_df.to_dict(orient="records")
-                print(f"Resuming: found {len(completed_ids)} already-completed rows in {output_csv}")
+                print(f"Resuming: found {len(completed_ids)} already-completed rows in {output_csv}", flush=True)
         except Exception:
             records = []
             completed_ids = set()
 
     if sample_n is not None and len(completed_ids) >= sample_n:
-        print(f"✓ Skipping {output_csv}: target of {sample_n} rows already met ({len(completed_ids)} completed).")
+        print(f"✓ Skipping {output_csv}: target of {sample_n} rows already met ({len(completed_ids)} completed).", flush=True)
         return
 
     if len(completed_ids) >= len(df):
-        print(f"✓ Skipping {output_csv}: all {len(df)} rows already completed.")
+        print(f"✓ Skipping {output_csv}: all {len(df)} rows already completed.", flush=True)
         return
 
     uncompleted_rows = [
@@ -176,48 +175,90 @@ def main(
         pending_tasks = uncompleted_rows
         total_target = len(df)
 
-    print(f"Target: {total_target} rows | Already done: {len(completed_ids)} | To process: {len(pending_tasks)}")
+    # Filter out empty prompts upfront so batches stay dense
+    valid_tasks = []
+    for conv_id, row in pending_tasks:
+        user_text = row[u_col] if u_col in row.index else None
+        if not isinstance(user_text, str) or not user_text.strip():
+            print(f"Skipping empty prompt at conv_id={conv_id}", flush=True)
+            continue
+        valid_tasks.append((conv_id, row, user_text.strip()))
 
-    if not pending_tasks:
-        print(f"✓ Skipping {output_csv}: no pending rows to process.")
+    print(f"Target: {total_target} rows | Already done: {len(completed_ids)} | To process: {len(valid_tasks)}", flush=True)
+
+    if not valid_tasks:
+        print(f"✓ Skipping {output_csv}: no pending non-empty rows to process.", flush=True)
         return
 
-    for conv_id, row in pending_tasks:
-        per_row_outputs = run_for_row(
-            row,
-            user_cols=user_cols,
-            max_user_turns=max_user_turns,
-        )
-        if not per_row_outputs:
-            print(f"Skipping empty prompt at conv_id={conv_id}")
-            continue
-        for o in per_row_outputs:
+    turn_idx = 0
+    if "_" in u_col:
+        try:
+            turn_idx = int(u_col.split("_")[1])
+        except (IndexError, ValueError):
+            turn_idx = 0
+
+    step = max(1, batch_size)
+    for start in range(0, len(valid_tasks), step):
+        batch = valid_tasks[start : start + step]
+        prompts = [item[2] for item in batch]
+        model_outputs = make_api_calls_batch(prompts, max_tokens=max_new_tokens)
+
+        for (conv_id, row, user_text), model_output in zip(batch, model_outputs):
             rec = {
                 **row.to_dict(),
                 "model_name": MODEL_NAME,
                 "conv_id": conv_id,
-                **o,
+                "user_turn_index": turn_idx,
+                "user_col": u_col,
+                "user_text": user_text,
+                "model_output": model_output,
             }
-            if "prompt" not in rec and "user_text" in rec:
-                rec["prompt"] = rec["user_text"]
+            if "prompt" not in rec:
+                rec["prompt"] = user_text
             records.append(rec)
 
-        if records:
-            out_df = pd.DataFrame.from_records(records)
-            if "conv_id" in out_df.columns:
-                out_df = out_df.sort_values("conv_id")
-            out_df.to_csv(output_csv, index=False)
-            print(f"Saved progress after conv_id={conv_id}; total rows so far: {len(out_df)}")
+        out_df = pd.DataFrame.from_records(records)
+        if "conv_id" in out_df.columns:
+            out_df = out_df.sort_values("conv_id")
+        out_df.to_csv(output_csv, index=False)
+        print(f"Saved progress after conv_id={batch[-1][0]}; total rows so far: {len(out_df)}", flush=True)
 
-    print(f"Done. Final rows written: {len(records)}")
+    print(f"Done. Final rows written: {len(records)}", flush=True)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run a local HuggingFace instruct model on a prompt CSV.")
-    parser.add_argument("input_csv", help="Path to input CSV")
-    parser.add_argument("output_csv", help="Path to output CSV")
+    parser = argparse.ArgumentParser(description="Run a local HuggingFace instruct model on one or more prompt CSVs.")
+    parser.add_argument("input_csv", nargs="?", default=None, help="Path to input CSV (single-file mode)")
+    parser.add_argument("output_csv", nargs="?", default=None, help="Path to output CSV (single-file mode)")
     parser.add_argument("sample_n", nargs="?", type=int, default=None, help="Optional row limit")
+    parser.add_argument("--job", action="append", nargs=2, metavar=("INPUT_CSV", "OUTPUT_CSV"),
+                        help="Repeatable (input_csv, output_csv) pair to run sequentially without reloading the model")
+    parser.add_argument("--sample-n", dest="sample_n_flag", type=int, default=None, help="Optional row limit")
     parser.add_argument("--col", "--input-col", dest="input_col", default=None, help="Explicit prompt column override")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                        help=f"Prompts per GPU batch (default: {DEFAULT_BATCH_SIZE})")
+    parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS,
+                        help=f"Max generated tokens (default: {DEFAULT_MAX_NEW_TOKENS})")
     args = parser.parse_args()
 
-    main(args.input_csv, args.output_csv, args.sample_n, input_col=args.input_col)
+    jobs = []
+    if args.job:
+        jobs.extend(args.job)
+    if args.input_csv and args.output_csv:
+        jobs.append((args.input_csv, args.output_csv))
+    elif args.input_csv or args.output_csv:
+        parser.error("Provide both input_csv and output_csv, or use --job INPUT_CSV OUTPUT_CSV.")
+
+    if not jobs:
+        parser.error("No jobs provided. Pass input_csv output_csv or --job INPUT_CSV OUTPUT_CSV.")
+
+    sample_n = args.sample_n_flag if args.sample_n_flag is not None else args.sample_n
+    for in_csv, out_csv in jobs:
+        main(
+            in_csv,
+            out_csv,
+            sample_n=sample_n,
+            input_col=args.input_col,
+            batch_size=args.batch_size,
+            max_new_tokens=args.max_new_tokens,
+        )
